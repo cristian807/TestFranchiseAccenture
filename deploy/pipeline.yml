@@ -1,0 +1,113 @@
+trigger:
+  branches:
+    include:
+      - develop
+
+pr:
+  branches:
+    include:
+      - develop
+
+pool:
+  vmImage: ubuntu-24.04
+
+variables:
+  - group: FRANCHISE_DEV
+  - name: IMAGE_NAME
+    value: ghcr.io/$(GHCR_USERNAME)/franchise
+  - name: APP_PORT
+    value: '8080'
+
+resources:
+  containers:
+    - container: postgres
+      image: postgres:16-alpine
+      env:
+        POSTGRES_DB: franchise_db
+        POSTGRES_USER: postgres
+        POSTGRES_PASSWORD: postgres
+      ports:
+        - 5432:5432
+      options: >-
+        --health-cmd "pg_isready -U postgres -d franchise_db"
+        --health-interval 5s
+        --health-timeout 5s
+        --health-retries 10
+
+stages:
+  - stage: CI
+    jobs:
+      - job: Test
+        services:
+          postgres: postgres
+        steps:
+          - checkout: self
+          - task: JavaToolInstaller@0
+            inputs:
+              versionSpec: '21'
+              jdkArchitectureOption: x64
+              jdkSourceOption: PreInstalled
+          - script: |
+              chmod +x ./gradlew
+              ./gradlew clean build --no-daemon
+            displayName: Test and build
+            env:
+              SPRING_PROFILES_ACTIVE: local
+              SPRING_R2DBC_URL: r2dbc:postgresql://localhost:5432/franchise_db
+              SPRING_R2DBC_USERNAME: postgres
+              SPRING_R2DBC_PASSWORD: postgres
+          - task: PublishTestResults@2
+            condition: always()
+            inputs:
+              testResultsFormat: JUnit
+              testResultsFiles: '**/build/test-results/test/*.xml'
+              failTaskOnFailedTests: true
+
+  - stage: Docker
+    dependsOn: CI
+    condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'), eq(variables['Build.SourceBranch'], 'refs/heads/develop'))
+    jobs:
+      - job: BuildAndPush
+        steps:
+          - checkout: self
+          - script: |
+              set -eu
+              echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin
+              docker build -t "$IMAGE_NAME:develop" -t "$IMAGE_NAME:sha-$BUILD_SOURCEVERSION" .
+              docker push "$IMAGE_NAME:develop"
+              docker push "$IMAGE_NAME:sha-$BUILD_SOURCEVERSION"
+              docker logout ghcr.io
+            displayName: Build and push image
+            env:
+              GHCR_USERNAME: $(GHCR_USERNAME)
+              GHCR_TOKEN: $(GHCR_TOKEN)
+              IMAGE_NAME: $(IMAGE_NAME)
+
+  - stage: Deploy
+    dependsOn: Docker
+    condition: succeeded()
+    jobs:
+      - job: DeployToHetzner
+        steps:
+          - task: SSH@0
+            displayName: Deploy to Hetzner
+            inputs:
+              sshEndpoint: HETZNER_FRANCHISE_DEV
+              runOptions: inline
+              inline: |
+                set -e
+                mkdir /opt/franchise
+                cd /opt/franchise
+                docker compose pull app
+                docker compose up -d --no-deps app
+                for attempt in $(seq 1 30); do
+                  if curl -fsS -o /dev/null http://127.0.0.1:$(APP_PORT)/v3/api-docs; then
+                    docker compose ps app
+                    exit 0
+                  fi
+                  sleep 2
+                done
+                docker compose logs --tail=100 app
+                exit 1
+              failOnStdErr: false
+              readyTimeout: '20000'
