@@ -39,4 +39,4 @@ Se implementó un proceso de **CI/CD mediante Azure DevOps**, utilizando un repo
 
 Puedes consultar la documentación de la API directamente desde Swagger UI:
 
-[Swagger UI – Documentación de la API](http://178.104.14.101:8080/swagger-ui/index.html)
+[Swagger UI – Documentación de la API](http://128.140.105.118:8080/swagger-ui/index.html)
